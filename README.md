@@ -25,7 +25,8 @@ Run FauxDWM from a shortcut or Command Prompt and tell it which style to use:
 
 | Style | How to use it |
 |---|---|
-| Windows Vista Aero | `fauxdwm.exe "C:\path\to\aero.msstyles"` |
+| Windows Vista, 7, 8, 10 or 11 `.msstyles` | `fauxdwm.exe "C:\path\to\aero.msstyles"` |
+| Windows XP (Luna, Royale, Royale Noir) | `fauxdwm.exe "C:\path\to\luna.msstyles"` (add `--variant homestead` or `metallic` to pick a colour scheme) |
 | Linux theme (GTK, Metacity, Xfce, Openbox) | `fauxdwm.exe "C:\path\to\theme-folder"` |
 | Built-in flat style | `fauxdwm.exe` |
 
@@ -94,5 +95,3 @@ The program ends up in the `build` folder.
 ## Credits
 
 This project was made with help from Claude, ChatGPT and Perplexity.
-
-<img width="1280" height="720" alt="image" src="https://github.com/user-attachments/assets/d3f069d0-d2af-4a4c-85cf-8a3dd6ed6782" />

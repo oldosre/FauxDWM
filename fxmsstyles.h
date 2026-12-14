@@ -62,6 +62,34 @@ struct PeResources {
         }
         return false;
     }
+    // The names of the entries under a named resource type (e.g. "TEXTFILE").
+    bool names(const char* type, std::vector<std::string>& out) const {
+        uint32_t a;
+        if (!entry(rsrcOff, type, 0, a) || !(a & 0x80000000u)) return false;
+        size_t dir = rsrcOff + (a & 0x7fffffff);
+        int named = u16(dir + 12);
+        for (int i = 0; i < named; i++) {
+            uint32_t name = u32(dir + 16 + (size_t)i * 8);
+            if (!(name & 0x80000000u)) continue;
+            size_t so = rsrcOff + (name & 0x7fffffff), len = u16(so);
+            std::string n;
+            for (size_t k = 0; k < len; k++) n += (char)u16(so + 2 + k * 2);
+            out.push_back(n);
+        }
+        return !out.empty();
+    }
+    // Same as find(), for a numeric resource type (2 = RT_BITMAP).
+    bool findT(int typeId, const char* nameStr, const uint8_t*& p, size_t& n) const {
+        uint32_t a, b, c;
+        if (!entry(rsrcOff, nullptr, typeId, a) || !(a & 0x80000000u)) return false;
+        if (!entry(rsrcOff + (a & 0x7fffffff), nameStr, 0, b) || !(b & 0x80000000u)) return false;
+        if (!entry(rsrcOff + (b & 0x7fffffff), nullptr, -1, c) || (c & 0x80000000u)) return false;
+        size_t de = rsrcOff + c, off;
+        uint32_t rva = u32(de), size = u32(de + 4);
+        if (!rvaToOff(rva, off) || off + size > data.size()) return false;
+        p = (const uint8_t*)data.data() + off; n = size;
+        return true;
+    }
     bool find(const char* type, const char* nameStr, int nameId, const uint8_t*& p, size_t& n) const {
         uint32_t a, b, c;
         if (!entry(rsrcOff, type, 0, a) || !(a & 0x80000000u)) return false;
@@ -79,10 +107,14 @@ struct PeResources {
 
 struct MsStylesEngine : Engine {
     // DWMWindow part numbers in the Vista aero.msstyles atlas
-    enum { PT_FRAME_BOTTOM = 36, PT_EDGE_LEFT = 37, PT_FRAME_TOP = 39, PT_STRIPES = 40, PT_TEXT_GLOW = 56,
+    enum { PT_FRAME_BOTTOM = 36, PT_EDGE_LEFT = 37, PT_FRAME_TOP = 39, PT_STRIPES = 40,
            PT_MIN = 3, PT_MAX = 5, PT_CLOSE = 7, PT_CLOSE_ALONE = 9, PT_GLOW_CLOSE = 11, PT_GLOW_BUTTON = 16,
            PT_GLYPH_CLOSE = 12, PT_GLYPH_HELP = 17, PT_GLYPH_MAX = 21, PT_GLYPH_MIN = 25, PT_GLYPH_RESTORE = 29,
-           PT_SMALL_CLOSE = 46, PT_SMALL_GLOW = 48, PT_GLYPH_SMALL_CLOSE = 49, PT_MAXPART = 64 };
+           PT_MAXPART = 96 };
+    // Parts that sit at different numbers in different Windows generations (set in load()).
+    int ptTextGlow = 56, ptSmallClose = 46, ptSmallGlow = 48, ptGlyphSmallClose = 49;
+    bool flat = false;      // Windows 8/10/11: a flat solid frame; the art only supplies the caption buttons
+    const char* gen = "Vista";
     struct PartDef { IRect rc; int count = 1; int ml = 0, mr = 0, mt = 0, mb = 0; bool ok = false; };
     PartDef parts[PT_MAXPART];
     Image atlas;
@@ -139,6 +171,24 @@ struct MsStylesEngine : Engine {
             err = "no image atlas (STREAM resource) for the glass frame"; return false;
         }
         if (!platDecodeImage(png, pngN, atlas)) { err = "could not decode the frame image atlas"; return false; }
+        // Which generation of style is this? The glass styles (Vista, 7) have the big reflection-stripes image;
+        // Windows 8/10/11 have none and draw a flat, solid frame (the colour comes from the system, not the file).
+        flat = !(parts[PT_STRIPES].ok && parts[PT_STRIPES].rc.w() > 400);
+        if (flat) {
+            gen = "Windows 8/10/11 (flat)";
+            for (int need : {PT_MIN, PT_MAX, PT_CLOSE})
+                if (!parts[need].ok || parts[need].rc.r > atlas.w || parts[need].rc.b > atlas.h) {
+                    err = "the DWMWindow parts are not laid out like any known Windows style (caption button part " + std::to_string(need) + " missing)";
+                    return false;
+                }
+            for (int fam = 0; fam < 5; fam++)
+                if (!parts[flatGlyph(fam, false)].ok && !parts[flatGlyph(fam, true)].ok) { err = "the style has no caption button glyphs"; return false; }
+            return true;
+        }
+        if (!(parts[42].ok && parts[42].rc.w() == 228)) { // Windows 7 / 8 keep Vista's numbers up to 41 and drop one part after that
+            gen = "Windows 7";
+            ptTextGlow = 55; ptSmallClose = 45; ptSmallGlow = 47; ptGlyphSmallClose = 48;
+        }
         for (int need : {PT_FRAME_TOP, PT_FRAME_BOTTOM, PT_EDGE_LEFT, PT_MIN, PT_MAX, PT_CLOSE, PT_GLYPH_CLOSE})
             if (!parts[need].ok || parts[need].rc.r > atlas.w || parts[need].rc.b > atlas.h) {
                 err = "the DWMWindow parts are not laid out like Windows Vista's aero.msstyles (part " + std::to_string(need) + " missing)";
@@ -218,8 +268,146 @@ struct MsStylesEngine : Engine {
         return v;
     }
 
+
+    // ---- flat (Windows 8/10/11) styles
+    // The glyph part for a caption-button family (0 close, 1 help, 2 maximize, 3 minimize, 4 restore); `dark`: the
+    // black set drawn on light title bars (the white set otherwise). Four sizes follow each base part.
+    int flatGlyph(int fam, bool darkGlyphs) const {
+        static const int onLight[5] = {11, 15, 19, 23, 27}, onDark[5] = {64, 68, 72, 76, 80}; // dark glyphs for light bars, light glyphs for dark bars
+        return darkGlyphs ? onLight[fam] : onDark[fam];
+    }
+    static constexpr int PT_FLAT_SMALL_GLYPH_ON_LIGHT = 38, PT_FLAT_SMALL_GLYPH_ON_DARK = 84, PT_FLAT_SMALL_CLOSE = 36;
+
+    void layoutFlat(const FrameIn& in, FrameOut& o) {
+        const double s = in.dpi / 96.0;
+        const int B = px(1, s);
+        int bl = B, br = B, bb = B;
+        coverNative(in, bl, br, bb);
+        const int titleH = in.nativeTitleH, top = in.inner.t - titleH;
+        o.outer = IRect{in.inner.l - bl, top, in.inner.r + br, in.inner.b + bb};
+        o.v[2] = B;
+        const int bh = std::min(titleH - (in.maximized ? 0 : B), px(32, s)), bw = in.tool ? px(34, s) : px(46, s);
+        const int y0 = top + (in.maximized ? 0 : B);
+        int x = o.outer.r - (in.maximized ? 0 : br);
+        if (in.hasClose) { o.rClose = IRect{x - bw, y0, x, y0 + bh}; x -= bw; }
+        if (in.hasMinMax && !in.tool) {
+            o.rMax = IRect{x - bw, y0, x, y0 + bh}; x -= bw;
+            o.rMin = IRect{x - bw, y0, x, y0 + bh}; x -= bw;
+        }
+        int lx = o.outer.l + px(12, s);
+        if (in.hasIcon) {
+            int isz = std::min(px(16, s), std::max(titleH - 4, 4));
+            int ix = o.outer.l + px(8, s), iy = top + (titleH - isz) / 2;
+            o.rIcon = IRect{ix, iy, ix + isz, iy + isz};
+            lx = ix + isz + px(8, s);
+        }
+        o.v[0] = lx; o.v[1] = std::max(x - px(8, s), lx);
+    }
+
+    bool describeFlat(const FrameIn& in, const FrameOut& o, GpuFrame& g) {
+        const int st = in.active ? 0 : 1;
+        const double s = in.dpi / 96.0;
+        const IRect ou = o.outer, inn = in.inner;
+        const bool light = platAppsLight();
+        g = GpuFrame();
+        g.outer = ou; g.hole = inn; g.glass = false; g.scale = (float)s; g.titleH = inn.t - ou.t;
+        g.rounded = !in.maximized && platWinBuild() >= 22000; // Windows 11 rounds its windows by 8 px
+        RGBA bar = light ? (in.active ? RGBA{243, 243, 243, 255} : RGBA{251, 251, 251, 255}) : (in.active ? RGBA{32, 32, 32, 255} : RGBA{43, 43, 43, 255});
+        g.tint[0] = bar.r / 255.0f; g.tint[1] = bar.g / 255.0f; g.tint[2] = bar.b / 255.0f; g.tint[3] = 1.0f;
+        auto pm = [](RGBA c, float a255, float* out) { float a = a255 / 255.0f; out[0] = c.r / 255.0f * a; out[1] = c.g / 255.0f * a; out[2] = c.b / 255.0f * a; out[3] = a; };
+        auto add = [&](const GpuSprite& sp) { if ((int)g.sprites.size() < GPU_MAX_SPRITES) g.sprites.push_back(sp); };
+        const float R = 8.0f;
+        if (g.rounded) {
+            g.cornerRows = 8;
+            for (int c = 0; c < 4; c++)
+                for (int i = 0; i < 8; i++) { float y = R - i - 0.5f; g.inset[c][i] = R - std::sqrt(R * R - y * y); }
+        }
+        // the 1-pixel outline of the window
+        g.outlineOn = true;
+        if (light) pm(RGBA{0, 0, 0, 255}, in.active ? 96.0f : 56.0f, g.outline); else pm(RGBA{255, 255, 255, 255}, in.active ? 60.0f : 35.0f, g.outline);
+        g.outlineRadius = g.rounded ? (float)(R * s) : 0.0f; g.outlineThick = (float)px(1, s);
+        g.nPre = 0;
+
+        // caption buttons: the face (state images in the art) and the glyph on it
+        const int gi = in.dpi >= 192 ? 3 : in.dpi >= 144 ? 2 : in.dpi >= 120 ? 1 : 0;
+        static const int glyphDpi[4] = {96, 120, 144, 192};
+        double gs = (double)in.dpi / glyphDpi[gi];
+        if (gs < 1.15) gs = 1.0;
+        struct B { int part; IRect r; bool en; int face, glyph; };
+        std::vector<B> btns;
+        auto glyphFor = [&](int fam) { int b = flatGlyph(fam, light); if (!parts[b].ok) b = flatGlyph(fam, !light); return b; };
+        auto smallGlyph = [&]() { int b = light ? PT_FLAT_SMALL_GLYPH_ON_LIGHT : PT_FLAT_SMALL_GLYPH_ON_DARK; if (!parts[b].ok) b = light ? PT_FLAT_SMALL_GLYPH_ON_DARK : PT_FLAT_SMALL_GLYPH_ON_LIGHT; return b; };
+        if (in.tool) btns.push_back(B{P_CLOSE, o.rClose, in.closeEn, (parts[PT_FLAT_SMALL_CLOSE].ok ? PT_FLAT_SMALL_CLOSE : PT_CLOSE) + st, smallGlyph()});
+        else {
+            bool alone = !in.hasMinMax;
+            btns.push_back(B{P_MIN, o.rMin, in.minEn, PT_MIN + st, glyphFor(3)});
+            btns.push_back(B{P_MAX, o.rMax, in.maxEn, PT_MAX + st, glyphFor(in.maximized ? 4 : 2)});
+            btns.push_back(B{P_CLOSE, o.rClose, in.closeEn, (alone && parts[PT_CLOSE_ALONE].ok ? PT_CLOSE_ALONE : PT_CLOSE) + st, glyphFor(0)});
+        }
+        for (const B& b : btns) {
+            if (b.r.empty()) continue;
+            bool hot = b.en && in.hover == b.part, down = hot && in.pressed == b.part;
+            int state = !b.en ? 3 : down ? 2 : hot ? 1 : 0;
+            const PartDef& pd = parts[b.face];
+            IRect f0 = atlasRect(b.face, state);
+            if (!f0.empty())
+                add(gpuNine(f0, b.r, std::max(pd.ml - 1, 0), std::max(pd.mr - 1, 0), std::max(pd.mt - 1, 0), std::max(pd.mb - 1, 0), s, ou));
+            int gstate = !b.en ? 3 : (!in.active && !hot) ? 3 : state;
+            IRect gl = atlasRect(b.glyph + gi, gstate);
+            if (!gl.empty()) {
+                int gw = (int)std::lround(gl.w() * gs), gh = (int)std::lround(gl.h() * gs);
+                int x = b.r.l + (b.r.w() - gw) / 2, y = b.r.t + (b.r.h() - gh) / 2;
+                add(gpuStretch(gl, IRect{x, y, x + gw, y + gh}, isect(b.r, ou)));
+            }
+        }
+
+        // title strip: icon and text
+        const IRect strip{ou.l, ou.t, ou.r, inn.t};
+        FontSpec f; f.tiny = in.tool;
+        int avail = std::max(o.v[1] - o.v[0], 0), tw = std::min(platTextWidth(in.title, f, in.dpi), avail);
+        g.tiny = in.tool;
+        g.decor = strip; g.iconBox = o.rIcon; g.textClip = IRect{o.v[0], ou.t, o.v[1], inn.t};
+        g.hasDecor = !strip.empty();
+        RGBA tc = light ? (in.active ? RGBA{0, 0, 0, 255} : RGBA{112, 112, 112, 255}) : (in.active ? RGBA{255, 255, 255, 255} : RGBA{150, 150, 150, 255});
+        g.textRGB[0] = tc.r; g.textRGB[1] = tc.g; g.textRGB[2] = tc.b;
+        if (tw > 0) {
+            int th = platTextHeight(f, in.dpi);
+            g.textBox = IRect{o.v[0], ou.t + (g.titleH - th) / 2, o.v[0] + tw, ou.t + (g.titleH - th) / 2 + th};
+        }
+        if (g.hasDecor) add(gpuStretch(IRect{0, 0, strip.w(), strip.h()}, strip, strip, 1.0f, 1));
+        return true;
+    }
+
+    // Software version of a flat frame: the shader's CPU reference over the frame's pixels, then the text and icon.
+    void drawFlat(const Surface& s0, const FrameIn& in, const FrameOut& o) {
+        GpuFrame g;
+        describeFlat(in, o, g);
+        const IRect ou = o.outer, inn = in.inner;
+        const Surface cv = s0.clipped(ou);
+        GpuRefEnv e; e.atlas = &atlas; e.decor = nullptr; e.canvasW = s0.clip.w(); e.canvasH = s0.clip.h();
+        for (int y = cv.clip.t; y < cv.clip.b; y++)
+            for (int x = cv.clip.l; x < cv.clip.r; x++) {
+                if (inn.has(x, y)) continue;
+                float c[4];
+                gpuRefShade(g, e, x + 0.5f, y + 0.5f, c);
+                if (c[3] <= 0.0f) continue;
+                auto q = [&](float v) { return (uint32_t)std::lround(std::clamp(v, 0.0f, 1.0f) * 255); };
+                uint32_t a = q(c[3]);
+                uint32_t pmv = (a << 24) | (std::min(q(c[0]), a) << 16) | (std::min(q(c[1]), a) << 8) | std::min(q(c[2]), a);
+                uint32_t* d = cv.at(x, y);
+                *d = over(*d, pmv);
+            }
+        if (!o.rIcon.empty() && in.icon) platDrawIcon(const_cast<Surface&>(cv), in.icon, o.rIcon, 255);
+        if (!g.textBox.empty()) {
+            FontSpec f; f.tiny = in.tool;
+            Surface cs = cv.clipped(g.textClip);
+            platDrawText(cs, in.title, f, in.dpi, g.textBox, RGBA{g.textRGB[0], g.textRGB[1], g.textRGB[2], 255}, in.rtlReading);
+        }
+    }
+
     // v[]: 0 text left, 1 text right, 2 border width
     void layout(const FrameIn& in, FrameOut& o) override {
+        if (flat) { layoutFlat(in, o); return; }
         double s = in.dpi / 96.0;
         int B = px(8, s), bl = B, br = B, bb = B;
         coverNative(in, bl, br, bb);
@@ -265,6 +453,7 @@ struct MsStylesEngine : Engine {
     // (fxd3d.h, mirrored by gpuRefShade in fxgpu.h) draws it in one pass together with the window's
     // content, over a blurred copy of whatever lies behind the window. Keep the two in step.
     bool gpuDescribe(const FrameIn& in, const FrameOut& o, GpuFrame& g) override {
+        if (flat) return describeFlat(in, o, g);
         if (!aeroArt) return false;
         const int st = in.active ? 0 : 1;
         const double s = in.dpi / 96.0;
@@ -353,7 +542,7 @@ struct MsStylesEngine : Engine {
         struct B { int part; IRect r; bool en; int face, glyph, glow; };
         bool alone = !in.hasMinMax;
         std::vector<B> btns;
-        if (in.tool) btns.push_back(B{P_CLOSE, o.rClose, in.closeEn, PT_SMALL_CLOSE + st, PT_GLYPH_SMALL_CLOSE, PT_SMALL_GLOW});
+        if (in.tool) btns.push_back(B{P_CLOSE, o.rClose, in.closeEn, ptSmallClose + st, ptGlyphSmallClose, ptSmallGlow});
         else {
             btns.push_back(B{P_MIN, o.rMin, in.minEn, PT_MIN + st, PT_GLYPH_MIN, PT_GLOW_BUTTON});
             btns.push_back(B{P_MAX, o.rMax, in.maxEn, PT_MAX + st, in.maximized ? PT_GLYPH_RESTORE : PT_GLYPH_MAX, PT_GLOW_BUTTON});
@@ -396,8 +585,8 @@ struct MsStylesEngine : Engine {
             int ty = ou.t + band + (g.titleH - band - th) / 2;
             IRect tb{o.v[0], ty, o.v[0] + tw, ty + th};
             g.textBox = tb;
-            IRect gl = atlasRect(PT_TEXT_GLOW, 0);
-            const PartDef& pd = parts[PT_TEXT_GLOW];
+            IRect gl = atlasRect(ptTextGlow, 0);
+            const PartDef& pd = parts[ptTextGlow];
             if (!gl.empty())
                 add(gpuNine(gl, IRect{tb.l - px(14, s), tb.t - px(9, s), tb.r + px(14, s), tb.b + px(9, s)}, std::max(pd.ml - 1, 0),
                             std::max(pd.mr - 1, 0), std::max(pd.mt - 1, 0), std::max(pd.mb - 1, 0), s, strip, in.active ? 1.0f : 170 / 255.0f));
@@ -407,6 +596,7 @@ struct MsStylesEngine : Engine {
     }
 
     void draw(const Surface& s0, const FrameIn& in, const FrameOut& o) override {
+        if (flat) { drawFlat(s0, in, o); return; }
         const int st = in.active ? 0 : 1;
         const double s = in.dpi / 96.0;
         const IRect ou = o.outer, inn = in.inner;
@@ -507,7 +697,7 @@ struct MsStylesEngine : Engine {
         struct B { int part; IRect r; bool en; int face, glyph, glow; };
         bool alone = !in.hasMinMax;
         std::vector<B> btns;
-        if (in.tool) btns.push_back(B{P_CLOSE, o.rClose, in.closeEn, PT_SMALL_CLOSE + st, PT_GLYPH_SMALL_CLOSE, PT_SMALL_GLOW});
+        if (in.tool) btns.push_back(B{P_CLOSE, o.rClose, in.closeEn, ptSmallClose + st, ptGlyphSmallClose, ptSmallGlow});
         else {
             btns.push_back(B{P_MIN, o.rMin, in.minEn, PT_MIN + st, PT_GLYPH_MIN, PT_GLOW_BUTTON});
             btns.push_back(B{P_MAX, o.rMax, in.maxEn, PT_MAX + st, in.maximized ? PT_GLYPH_RESTORE : PT_GLYPH_MAX, PT_GLOW_BUTTON});
@@ -543,8 +733,8 @@ struct MsStylesEngine : Engine {
             int th = platTextHeight(f, in.dpi), band = in.maximized ? 0 : std::min(px(6, s), titleH / 4);
             int ty = ou.t + band + (titleH - band - th) / 2;
             IRect tb{o.v[0], ty, o.v[0] + tw, ty + th};
-            const Image& glow = img(PT_TEXT_GLOW, 0);
-            const PartDef& pd = parts[PT_TEXT_GLOW];
+            const Image& glow = img(ptTextGlow, 0);
+            const PartDef& pd = parts[ptTextGlow];
             Surface ts = cv.clipped(IRect{ou.l, ou.t, ou.r, inn.t});
             if (glow.ok())
                 drawNine(ts, glow, IRect{tb.l - px(14, s), tb.t - px(9, s), tb.r + px(14, s), tb.b + px(9, s)}, std::max(pd.ml - 1, 0),

@@ -105,6 +105,8 @@ cbuffer CB : register(b0)
     float4 uMisc;      // x sprite count, y sprites before the edge line, z content is opaque
     float4 uFx;        // x reflection strength, y shadow reach, z shadow alpha, w shadow corner radius
     float4 uFx2;       // x shadow offset down
+    float4 uOut;       // premultiplied colour of the outline along the window's border
+    float4 uOutP;      // x outline corner radius, y thickness, z on
     float4 uSp[MAXSP * 6];
 };
 
@@ -181,6 +183,16 @@ float shadowAlpha(float2 lp, float2 size)
     return uFx.z * k * k;
 }
 
+float outlineCov(float2 lp, float2 size)
+{
+    float2 h = size * 0.5;
+    float2 q = lp - h;
+    float R = uOutP.x;
+    float2 d = abs(q) - h + R;
+    float dd = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - R;
+    return saturate(0.5 - dd) * saturate(dd + uOutP.y + 0.5);
+}
+
 float4 glassBase(float2 p)
 {
     float2 uv = (p - uBlurA.xy) * uBlurA.z / uBlurB.xy;
@@ -254,6 +266,7 @@ PSOut PSWindow(VSOut v)
             float a = tAtlas.SampleLevel(sLin, st / uSizes0.zw, 0).a * uGlass.z;
             col = over4(col, float4(a, a, a, a));
         }
+        if (uOutP.z > 0.5) { float oa = outlineCov(lp, size); if (oa > 0.0) col = over4(col, uOut * oa); }
         int n = (int)(uMisc.x + 0.5);
         int pre = (int)(uMisc.y + 0.5);
         [loop] for (int i = 0; i < pre; i++) {
@@ -352,7 +365,7 @@ float4 PSPresent(float4 sv : SV_Position) : SV_Target
 struct CBFrame {
     float outer[4], hole[4], src[4], sizes0[4], sizes1[4], blurA[4], blurB[4], tint[4], glass[4], veil[4], stripes[4], shape[4];
     float inset[8][4];
-    float edge[4], edgeBox[4], edgeP[4], misc[4], fx[4], fx2[4];
+    float edge[4], edgeBox[4], edgeP[4], misc[4], fx[4], fx2[4], out[4], outp[4];
     float sp[GPU_MAX_SPRITES * 6][4];
 };
 struct CBBlur { float src[4], bounds[4], param[4]; };
@@ -782,6 +795,8 @@ struct Compositor {
         setv(cb.glass, f.hiPeak, (float)f.titleH, f.stripeAlpha, (float)((f.glass ? 1 : 0) | (f.rounded ? 2 : 0) | 4));
         setv(cb.fx, f.reflect, f.shadowMargin, f.shadowAlpha, f.shadowRadius);
         setv(cb.fx2, f.shadowOffset, 0, 0, 0);
+        memcpy(cb.out, f.outline, sizeof cb.out);
+        setv(cb.outp, f.outlineRadius, f.outlineThick, f.outlineOn ? 1.0f : 0.0f, 0);
         memcpy(cb.veil, f.veil, sizeof cb.veil);
         setv(cb.stripes, (float)f.stripes.l, (float)f.stripes.t, (float)f.stripes.r, (float)f.stripes.b);
         setv(cb.shape, f.scale, (float)(f.rounded ? f.cornerRows : 0), 0, 0);

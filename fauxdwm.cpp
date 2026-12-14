@@ -168,6 +168,22 @@ bool platDecodeImage(const void* data, size_t size, Image& out) {
     stream->Release();
     return ok;
 }
+int platWinBuild() {
+    typedef LONG (WINAPI* RtlGetVersionFn)(OSVERSIONINFOW*);
+    static int build = 0;
+    if (!build) {
+        OSVERSIONINFOW vi{}; vi.dwOSVersionInfoSize = sizeof vi;
+        if (HMODULE nt = GetModuleHandleW(L"ntdll.dll"))
+            if (auto f = (RtlGetVersionFn)(void*)GetProcAddress(nt, "RtlGetVersion")) if (f(&vi) == 0) build = (int)vi.dwBuildNumber;
+        if (!build) build = 19045;
+    }
+    return build;
+}
+bool platAppsLight() {
+    DWORD light = 1, cb = sizeof light;
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &cb);
+    return light != 0;
+}
 bool platAccentColor(RGBA& out) {
     DWORD argb = 0; BOOL opaque = FALSE;
     if (FAILED(DwmGetColorizationColor(&argb, &opaque))) return false;
@@ -183,7 +199,7 @@ static BOOL (WINAPI* pSystemParametersInfoForDpi)(UINT, UINT, void*, UINT, UINT)
 // Title fonts: the Windows caption font (per-DPI), optionally bold / small-caption / scaled by the theme.
 struct FontInfo { HFONT font; int height; };
 static const FontInfo& fontFor(const FontSpec& f, int dpi) {
-    static std::map<long long, FontInfo> cache;
+    static std::map<std::string, FontInfo> cache;
     static NONCLIENTMETRICSW ncm; static int sysDpi;
     if (!sysDpi) {
         ncm.cbSize = sizeof ncm;
@@ -191,7 +207,8 @@ static const FontInfo& fontFor(const FontSpec& f, int dpi) {
         HDC dc = GetDC(nullptr); sysDpi = GetDeviceCaps(dc, LOGPIXELSY); ReleaseDC(nullptr, dc);
         if (!sysDpi) sysDpi = 96;
     }
-    long long key = ((long long)dpi << 24) | ((long long)std::lround(f.scale * 1000) << 2) | (f.bold ? 2 : 0) | (f.tiny ? 1 : 0);
+    std::string key = std::to_string(dpi) + "/" + std::to_string(std::lround(f.scale * 1000)) + (f.bold ? "b" : "n") + (f.tiny ? "t" : "r");
+    if (f.face) key += "/" + narrow(f.face) + "/" + std::to_string(std::lround(f.points * 10));
     auto it = cache.find(key);
     if (it != cache.end()) return it->second;
     LOGFONTW lf = f.tiny ? ncm.lfSmCaptionFont : ncm.lfCaptionFont;
@@ -202,6 +219,11 @@ static const FontInfo& fontFor(const FontSpec& f, int dpi) {
         lf = f.tiny ? nd.lfSmCaptionFont : nd.lfCaptionFont;
         lf.lfHeight = -std::max(6, (int)std::lround(std::abs(lf.lfHeight) * f.scale));
     } else lf.lfHeight = -std::max(6, (int)std::lround(std::abs(lf.lfHeight) * (double)dpi / sysDpi * f.scale));
+    if (f.face && *f.face) { // a particular typeface (XP styles)
+        wcsncpy(lf.lfFaceName, f.face, LF_FACESIZE - 1);
+        if (f.points > 0) lf.lfHeight = -std::max(6, (int)std::lround(f.points * dpi / 72.0 * f.scale));
+        lf.lfWeight = f.bold ? FW_BOLD : FW_NORMAL; lf.lfItalic = 0;
+    }
     lf.lfQuality = CLEARTYPE_QUALITY;
     if (f.bold) lf.lfWeight = FW_BOLD;
     FontInfo fi{CreateFontIndirectW(&lf), 0};
@@ -325,7 +347,9 @@ static const CacheEnt& cached(HWND h, bool wantIcon, bool wantClose) {
         e.closeEn = !(GetClassLongPtrW(h, GCL_STYLE) & CS_NOCLOSE);
         if (HMENU m = GetSystemMenu(h, FALSE)) {
             UINT st = GetMenuState(m, SC_CLOSE, MF_BYCOMMAND);
-            if (st == (UINT)-1 || (st & (MF_GRAYED | MF_DISABLED))) e.closeEn = false;
+            // -1 means the app has no standard Close item in its system menu (custom or missing menu): that
+            // doesn't disable the button, so only an explicit grayed state does.
+            if (st != (UINT)-1 && (st & (MF_GRAYED | MF_DISABLED))) e.closeEn = false;
         }
     }
     return g_cache[h] = e;
@@ -784,7 +808,7 @@ static void renderDecor(const WinInfo& w, const GpuFrame& f, Image& out, uint64_
     if (sw <= 0 || sh <= 0) return;
     uint64_t k = 1469598103934665603ull;
     auto mix = [&](uint64_t v) { k = (k ^ v) * 1099511628211ull; };
-    mix(sw); mix(sh); mix((uint64_t)(uintptr_t)w.in.icon); mix(w.in.dpi); mix(w.in.tool); mix(w.in.rtlReading);
+    mix(sw); mix(sh); mix(((uint64_t)f.textRGB[0] << 16) | (f.textRGB[1] << 8) | f.textRGB[2]); mix((uint64_t)(uintptr_t)w.in.icon); mix(w.in.dpi); mix(w.in.tool); mix(w.in.rtlReading);
     for (wchar_t c : w.in.title) mix(c);
     for (int v : {f.iconBox.l, f.iconBox.t, f.iconBox.r, f.iconBox.b, f.textBox.l, f.textBox.t, f.textBox.r, f.textBox.b,
                   f.textClip.l, f.textClip.r}) mix((uint32_t)v);
@@ -813,7 +837,7 @@ static void renderDecor(const WinInfo& w, const GpuFrame& f, Image& out, uint64_
             HRGN rgn = CreateRectRgn(tc.l, tc.t, tc.r, tc.b);
             SelectClipRgn(dc, rgn);
             SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(0, 0, 0));
+            SetTextColor(dc, RGB(f.textRGB[0], f.textRGB[1], f.textRGB[2]));
             RECT rc{tb.l, tb.t, tb.r, tb.b};
             UINT fl = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS | DT_LEFT;
             if (w.in.rtlReading) fl |= DT_RTLREADING;
@@ -1600,6 +1624,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         else if (!lstrcmpiW(argv[i], L"--no-crop")) g_crop = false;
         else if (!lstrcmpiW(argv[i], L"--no-blur")) g_blur = false;
         else if (!lstrcmpiW(argv[i], L"--no-gpu")) g_gpuWanted = false;
+        else if (!lstrcmpiW(argv[i], L"--variant") && i + 1 < argc) g_styleVariant = narrow(argv[++i]);
         else if (!lstrcmpiW(argv[i], L"--content-opaque")) g_contentOpaque = true;
         else if (!lstrcmpiW(argv[i], L"--engine") && i + 1 < argc) g_prefer = lower(narrow(argv[++i]));
         else g_themeDir = narrow(argv[i]);

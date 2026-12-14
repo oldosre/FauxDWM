@@ -38,6 +38,9 @@ struct GpuFrame {
     // line around the content hole: a stroke `edgeThick` wide just inside `edgeBox`, with the top
     // corners rounded by edgeRadius
     bool edgeOn = false; float edge[4] = {0, 0, 0, 0}; IRect edgeBox; float edgeRadius = 0, edgeThick = 1;
+    // 1-pixel outline along the window's own (rounded) border, for flat styles: radius in px, 0 = square
+    bool outlineOn = false; float outline[4] = {0, 0, 0, 0}; float outlineRadius = 0, outlineThick = 1;
+    uint8_t textRGB[3] = {0, 0, 0}; // colour of the title text in the title strip
     int nPre = 0;                 // sprites drawn before the edge line; the rest are drawn after it
     std::vector<GpuSprite> sprites;
     // the title strip texture (see the host): icon and title text
@@ -160,6 +163,13 @@ static inline float gpuEdge(const GpuFrame& f, float px, float py) {
     return std::clamp(0.5f - dist, 0.0f, 1.0f) * std::clamp(dist + f.edgeThick + 0.5f, 0.0f, 1.0f);
 }
 
+static inline float gpuOutline(const GpuFrame& f, float lx, float ly, float sw, float sh) {
+    float hx = sw * 0.5f, hy = sh * 0.5f, qx = lx - hx, qy = ly - hy, R = f.outlineRadius;
+    float dx = std::fabs(qx) - hx + R, dy = std::fabs(qy) - hy + R;
+    float dd = std::sqrt(std::max(dx, 0.0f) * std::max(dx, 0.0f) + std::max(dy, 0.0f) * std::max(dy, 0.0f)) + std::min(std::max(dx, dy), 0.0f) - R;
+    return std::clamp(0.5f - dd, 0.0f, 1.0f) * std::clamp(dd + f.outlineThick + 0.5f, 0.0f, 1.0f);
+}
+
 // The glass behind a pixel: the blurred backdrop with the frame's tint over it. Opaque.
 static inline void gpuGlassBase(const GpuFrame& f, const GpuRefEnv& e, float px, float py, float* o) {
     float b[4] = {0, 0, 0, 1};
@@ -212,6 +222,10 @@ static inline void gpuRefShade(const GpuFrame& f, const GpuRefEnv& e, float px, 
             float t[4]; gpuTex(*e.atlas, tx, ty, t);
             float a = t[3] * f.stripeAlpha, st[4] = {a, a, a, a};
             gpuOver(col, st);
+        }
+        if (f.outlineOn) {
+            float a = gpuOutline(f, lx, ly, sw, sh);
+            if (a > 0) { float ol[4] = {f.outline[0] * a, f.outline[1] * a, f.outline[2] * a, f.outline[3] * a}; gpuOver(col, ol); }
         }
         int n = (int)f.sprites.size();
         for (int i = 0; i < f.nPre; i++) {

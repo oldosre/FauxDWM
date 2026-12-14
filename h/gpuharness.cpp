@@ -23,6 +23,8 @@ bool platDecodeImage(const void* data,size_t n,Image& out){
   for(size_t i=0;i<out.px.size();i++){RGBA c{buf[i*4+2],buf[i*4+1],buf[i*4],buf[i*4+3]}; out.px[i]=premul(c);}
   return true;}
 bool platAccentColor(RGBA&){return false;}
+bool platAppsLight(){return true;}
+int platWinBuild(){return 22621;}
 static int fh(const FontSpec& f,int dpi){ return (int)std::lround((f.tiny?13:16)*f.scale*dpi/96.0); }
 int platTextHeight(const FontSpec& f,int dpi){return fh(f,dpi);}
 int platTextWidth(const std::wstring& s,const FontSpec& f,int dpi){return (int)(s.size()*std::max(1,fh(f,dpi)*(f.bold?9:8)/16));}
@@ -86,7 +88,7 @@ int main(int argc,char**argv){
     fill(ls,in.inner,premul(RGBA{0xfa,0xfa,0xfa,255}));
     Image fr; fr.alloc(CW,CH); Surface fs=surfaceOf(fr); eng->draw(fs,in,o); fill(fs,in.inner,0,true); blit(ls,fr,0,0);
     // right: the GPU description through the CPU reference of the shader
-    GpuFrame g; if(!eng->gpuDescribe(in,o,g)){ printf("gpuDescribe refused\n"); return 2; }
+    GpuFrame g; if(!eng->gpuDescribe(in,o,g)) continue; // software-only engine (XP styles): the left half is the render
     Image decor; decor.alloc(std::max(g.decor.w(),1),std::max(g.decor.h(),1));
     { Surface ds2=surfaceOf(decor); ds2.clip=IRect{0,0,decor.w,decor.h};
       if(!g.iconBox.empty()) platDrawIcon(ds2,in.icon,IRect{g.iconBox.l-g.decor.l,g.iconBox.t-g.decor.t,g.iconBox.r-g.decor.l,g.iconBox.b-g.decor.t},255);

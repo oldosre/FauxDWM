@@ -699,6 +699,7 @@ struct ObEngine : Engine {
 #include "fxgpu.h"
 #include "fxmetacity.h"
 #include "fxmsstyles.h"
+#include "fxluna.h"
 
 // ================================================================= loader ===
 
@@ -723,7 +724,14 @@ static inline std::unique_ptr<Engine> loadThemeEngine(std::string dir, const std
         std::unique_ptr<MsStylesEngine> m(new MsStylesEngine());
         std::string merr;
         if (m->load(mss, merr)) return m;
-        if (mss == dir || prefer == "msstyles") { err = baseName(mss) + ": " + merr; return nullptr; }
+        // not a Vista-or-later style: try it as a Windows XP style (Luna, Royale, ...)
+        std::unique_ptr<LunaEngine> xp(new LunaEngine());
+        std::string xerr;
+        if (xp->load(mss, xerr)) return xp;
+        if (mss == dir || prefer == "msstyles") {
+            err = baseName(mss) + ": " + (merr.compare(0, 7, "no CMAP") == 0 ? xerr : merr);
+            return nullptr;
+        }
     }
     if (!platIsDir(dir)) { err = "Theme directory not found:\n" + dir; return nullptr; }
     // pointed straight at a sub-folder (xfwm4/, metacity-1/, openbox-3/)? use its parent

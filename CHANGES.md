@@ -55,3 +55,10 @@ frames in software or mirrors windows with DWM thumbnails. fxd3d.h does it all o
   showed through as small grey squares. A themed window now owns its whole rectangle: corner pixels show
   the scene behind it (wallpaper and lower windows) plus the shadow, never the real window underneath.
   (Desktop icons are not part of the scene, so they are not shown inside those few corner pixels.)
+
+## More msstyles generations
+- **Windows 7 / 8 aero.msstyles**: Win7 numbers its DWMWindow parts one lower than Vista after part 41; this is now detected, which removes the stray "tab" shape behind titles.
+- **Windows 10 / 11 aero.msstyles**: flat frames. Solid title bar (light or dark following the app mode), 1px outline, caption buttons and glyphs from the file, 8px rounded corners on Windows 11 (build 22000+). Runs on the GPU path, with a software fallback.
+- **Windows XP**: Luna (Blue, Homestead, Metallic), Royale and Royale Noir `.msstyles` (`--variant homestead|metallic|...` picks a colour scheme).
+- New `platWinBuild()` hook. The 1px outline is a new shader feature.
+- Untested on Windows; the Win10/11 part numbering was worked out from the art shapes.

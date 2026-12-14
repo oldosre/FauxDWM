@@ -56,7 +56,11 @@ static inline Surface surfaceOf(Image& im, int ox = 0, int oy = 0) {
 // --------------------------------------------------------- platform hooks ---
 // Implemented by the host (fauxdwm.cpp on Windows, the test harness elsewhere).
 
-struct FontSpec { double scale = 1.0; bool bold = false, tiny = false; };
+struct FontSpec {
+    double scale = 1.0; bool bold = false, tiny = false;
+    const wchar_t* face = nullptr; // a particular typeface instead of the system caption font (XP styles)
+    double points = 0;             // with `face`: size in points (0 = the system size)
+};
 bool platReadFile(const std::string& path, std::string& out); // UTF-8 path, '/' separators
 bool platIsDir(const std::string& path);
 bool platIsFile(const std::string& path);
@@ -67,7 +71,9 @@ int platTextWidth(const std::wstring& s, const FontSpec& f, int dpi);
 void platDrawText(Surface& s, const std::wstring& text, const FontSpec& f, int dpi, IRect box, RGBA color, bool rtlReading);
 void platDrawIcon(Surface& s, void* icon, IRect box, int alpha);
 bool platDecodeImage(const void* data, size_t size, Image& out); // PNG held in memory
-bool platAccentColor(RGBA& out); // the desktop's accent / colorization colour, if there is one
+bool platAccentColor(RGBA& out);
+bool platAppsLight(); // the user's "app mode": true = light
+int platWinBuild();   // Windows build number (22000 and up = Windows 11) // the desktop's accent / colorization colour, if there is one
 
 // ----------------------------------------------------------------- pixels ---
 
@@ -209,7 +215,7 @@ static inline void drawSub(const Surface& s, const Image& im, IRect src, IRect d
     }
 }
 // Nine-slice: corners keep their size (times `scale`), edges and centre stretch.
-static inline void drawNine(const Surface& s, const Image& im, IRect dst, int ml, int mr, int mt, int mb, double scale = 1.0, int alpha = 255) {
+static inline void drawNine(const Surface& s, const Image& im, IRect dst, int ml, int mr, int mt, int mb, double scale = 1.0, int alpha = 255, bool nearest = false) {
     if (!im.ok() || dst.empty()) return;
     ml = std::clamp(ml, 0, im.w); mr = std::clamp(mr, 0, im.w - ml); mt = std::clamp(mt, 0, im.h); mb = std::clamp(mb, 0, im.h - mt);
     int dl = (int)std::lround(ml * scale), dr = (int)std::lround(mr * scale), dt = (int)std::lround(mt * scale), db = (int)std::lround(mb * scale);
@@ -219,7 +225,7 @@ static inline void drawNine(const Surface& s, const Image& im, IRect dst, int ml
     int dx[4] = {dst.l, dst.l + dl, dst.r - dr, dst.r}, dy[4] = {dst.t, dst.t + dt, dst.b - db, dst.b};
     for (int j = 0; j < 3; j++)
         for (int i = 0; i < 3; i++)
-            drawSub(s, im, IRect{sx[i], sy[j], sx[i + 1], sy[j + 1]}, IRect{dx[i], dy[j], dx[i + 1], dy[j + 1]}, alpha);
+            drawSub(s, im, IRect{sx[i], sy[j], sx[i + 1], sy[j + 1]}, IRect{dx[i], dy[j], dx[i + 1], dy[j + 1]}, alpha, nearest);
 }
 static inline Image scaleImage(const Image& src, int nw, int nh) { // nearest when enlarging, bilinear otherwise
     if (!src.ok()) return src;
