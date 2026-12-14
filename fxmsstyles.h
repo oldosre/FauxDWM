@@ -257,9 +257,15 @@ struct MsStylesEngine : Engine {
         v.assign(ch, 0);
         for (int row = 0; row < ch; row++) {
             int y = bottom ? ch - 1 - row : row, n = 0;
+            // The outline of the window is the ridge of strongest alpha on each row: the art also carries a faint,
+            // semi-transparent glow outside that ridge, and treating that glow as "inside" left the corners
+            // nearly square. The window's edge is where the row first reaches most of its peak alpha.
+            uint32_t peak = 0;
+            for (int x = 0; x < cw; x++) peak = std::max(peak, tmp.px[(size_t)y * cw + x] >> 24);
+            const uint32_t need = std::max<uint32_t>(60, peak * 4 / 5);
             for (; n < cw; n++) {
                 int x = right ? cw - 1 - n : n;
-                if ((tmp.px[(size_t)y * cw + x] >> 24) >= 60) break;
+                if ((tmp.px[(size_t)y * cw + x] >> 24) >= need) break;
             }
             // A row with no frame art at all lies outside the rounded corner: clip the whole row
             // rather than letting the glass paint a square corner over it.

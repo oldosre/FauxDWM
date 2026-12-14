@@ -62,3 +62,4 @@ frames in software or mirrors windows with DWM thumbnails. fxd3d.h does it all o
 - **Windows XP**: Luna (Blue, Homestead, Metallic), Royale and Royale Noir `.msstyles` (`--variant homestead|metallic|...` picks a colour scheme).
 - New `platWinBuild()` hook. The 1px outline is a new shader feature.
 - Untested on Windows; the Win10/11 part numbering was worked out from the art shapes.
+- **Vista/7 corners**: the rounded outline is now read from the strongest-alpha ridge of the frame art rather than its faint outer glow, so the corners are properly masked.
