@@ -21,6 +21,8 @@
 #include <dxgi1_2.h>
 #include <dcomp.h>
 #include <d3dcompiler.h>
+#include "fxprof.h"
+#include "fxwatch.h"
 #include <windows.graphics.capture.h>
 #include <windows.graphics.capture.interop.h>
 #include <windows.graphics.directx.direct3d11.interop.h>
@@ -381,11 +383,73 @@ struct Cap {
     Com<ID3D11Texture2D> tex; Com<ID3D11ShaderResourceView> srv;
     int tw = 0, th = 0;
     SizeInt32 poolSize{0, 0};
-    bool failed = false; HRESULT hr = S_OK; DWORD failTick = 0;
+    bool failed = false; HRESULT hr = S_OK; DWORD failTick = 0, retryMs = 2000;
     unsigned frames = 0;
     bool seen = false;
 };
 struct DecorTex { Com<ID3D11Texture2D> tex; Com<ID3D11ShaderResourceView> srv; int w = 0, h = 0; uint64_t key = ~0ull; bool seen = false; };
+// GPU timestamps for the built-in profiler (fxprof.h). A ring of small query sets: marks are recorded while the frame is
+// built and read back a few frames later, so measuring never makes the CPU wait for the GPU.
+struct GpuTimer {
+    static const int R = 8, M = 96;
+    struct Slot { Com<ID3D11Query> disj; Com<ID3D11Query> ts[M]; unsigned char cat[M]; int n = 0; bool busy = false; };
+    Slot s[R];
+    int cur = -1, next = 0;
+    ID3D11Device* d = nullptr; ID3D11DeviceContext* c = nullptr;
+    void init(ID3D11Device* dev, ID3D11DeviceContext* ctx) { d = dev; c = ctx; }
+    bool begin() {
+        if (!fxprof::on || !d || cur >= 0) return false;
+        for (int k = 0; k < R; k++) {
+            int i = (next + k) % R;
+            Slot& t = s[i];
+            if (t.busy) continue;
+            if (!t.disj) { D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP_DISJOINT, 0}; if (FAILED(d->CreateQuery(&qd, t.disj.put()))) return false; }
+            cur = i; next = (i + 1) % R; t.n = 0;
+            c->Begin(t.disj.get());
+            mark(-1);
+            return true;
+        }
+        return false;   // the GPU is behind: drop this measurement
+    }
+    // the time since the previous mark is charged to `cat`
+    void mark(int cat) {
+        if (cur < 0) return;
+        Slot& t = s[cur];
+        if (t.n >= M) return;
+        if (!t.ts[t.n]) { D3D11_QUERY_DESC qd{D3D11_QUERY_TIMESTAMP, 0}; if (FAILED(d->CreateQuery(&qd, t.ts[t.n].put()))) return; }
+        c->End(t.ts[t.n].get());
+        t.cat[t.n] = (unsigned char)(cat + 1);
+        t.n++;
+    }
+    void end() {
+        if (cur < 0) return;
+        Slot& t = s[cur];
+        c->End(t.disj.get());
+        t.busy = true;
+        cur = -1;
+    }
+    // read back whatever has finished; category k is reported as fxprof id firstId + k
+    void collect(int firstId, int nCats) {
+        if (!fxprof::on) return;
+        for (int i = 0; i < R; i++) {
+            Slot& t = s[i];
+            if (!t.busy) continue;
+            D3D11_QUERY_DATA_TIMESTAMP_DISJOINT dj{};
+            if (c->GetData(t.disj.get(), &dj, sizeof dj, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) continue;   // not ready yet
+            UINT64 prev = 0; bool have = true; double sum[16] = {};
+            for (int k = 0; k < t.n; k++) {
+                UINT64 v = 0;
+                if (c->GetData(t.ts[k].get(), &v, sizeof v, D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK) { have = false; break; }
+                if (k > 0 && !dj.Disjoint && dj.Frequency) { int cat = (int)t.cat[k] - 1; if (cat >= 0 && cat < 16) sum[cat] += (double)(v - prev) * 1000.0 / (double)dj.Frequency; }
+                prev = v;
+            }
+            if (!have) continue;
+            if (!dj.Disjoint) for (int cat = 0; cat < nCats; cat++) if (sum[cat] > 0) fxprof::add((fxprof::Id)(firstId + cat), sum[cat]);
+            t.busy = false;
+        }
+    }
+};
+
 struct Level { Com<ID3D11Texture2D> tex; Com<ID3D11RenderTargetView> rtv; Com<ID3D11ShaderResourceView> srv; int w = 0, h = 0; };
 
 struct Compositor {
@@ -422,8 +486,15 @@ struct Compositor {
     Com<ID3D11Texture2D> wallTex; Com<ID3D11ShaderResourceView> wallSrv; int wallW = 0, wallH = 0;
     Com<ID3D11Texture2D> dummyTex; Com<ID3D11ShaderResourceView> dummySrv;
     std::unordered_map<HWND, Cap> caps;
+    // Starting a capture is a call into another process (GraphicsCapture.dll talks to the desktop compositor and the target
+    // window) with no timeout, and a window that does not answer used to freeze fauxdwm completely. So starting and stopping
+    // captures happens on short-lived worker threads, and a start that takes too long is given up on.
+    struct StartJob { HWND h = nullptr; Cap cap; std::atomic<int> state{0}; std::atomic<const char*> step{"queued"}; DWORD t0 = 0; bool abandoned = false; };
+    std::unordered_map<HWND, std::shared_ptr<StartJob>> starting;
     std::unordered_map<HWND, DecorTex> decors;
     unsigned drawCalls = 0, blurPasses = 0;
+    GpuTimer gtRender, gtPoll;                        // profiler: GPU timestamps for the frame and for the capture copies
+    double lastPresentMs = 0;
 
     // ---------------------------------------------------------------- setup ---
 
@@ -552,6 +623,7 @@ struct Compositor {
         uint32_t zero = 0;
         if (!makeTexture(1, 1, &zero, dummyTex, dummySrv)) return false;
         if (!makeTargets()) return false;
+        gtRender.init(dev.get(), ctx.get()); gtPoll.init(dev.get(), ctx.get());
         ok = true;
         return true;
     }
@@ -622,47 +694,117 @@ struct Compositor {
 
     // ------------------------------------------------------------- capture ---
 
-    bool startCapture(HWND h, Cap& c) {
+    bool startCapture(HWND h, Cap& c, std::atomic<const char*>* step = nullptr) {
+        auto at = [&](const char* t) { if (step) step->store(t); };
+        at("CreateForWindow");
         HRESULT hr = interop->CreateForWindow(h, kIID_Item, c.item.putv());
         if (FAILED(hr)) { c.hr = hr; return false; }
+        at("item size");
         SizeInt32 sz{0, 0};
         if (FAILED(hr = c.item->get_Size(&sz)) || sz.Width <= 0 || sz.Height <= 0) { c.hr = FAILED(hr) ? hr : E_FAIL; return false; }
+        at("CreateFreeThreaded");
         hr = statics->CreateFreeThreaded(rtDev.get(), ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized, 3, sz, c.pool.put());
         if (FAILED(hr)) { c.hr = hr; return false; }
         c.poolSize = sz;
+        at("CreateCaptureSession");
         if (FAILED(hr = c.pool->CreateCaptureSession(c.item.get(), c.session.put()))) { c.hr = hr; return false; }
+        at("session options");
         Com<IGraphicsCaptureSession2> s2;
         if (SUCCEEDED(c.session->QueryInterface(kIID_Session2, s2.putv()))) s2->put_IsCursorCaptureEnabled(FALSE); // the real cursor is not part of the picture
         Com<IGraphicsCaptureSession3> s3;
         if (SUCCEEDED(c.session->QueryInterface(kIID_Session3, s3.putv()))) s3->put_IsBorderRequired(FALSE);        // may be refused; the border is under our window anyway
+        at("StartCapture");
         if (FAILED(hr = c.session->StartCapture())) { c.hr = hr; return false; }
         return true;
     }
 
+    struct StartArg { Compositor* self; std::shared_ptr<StartJob> job; };
+    static DWORD WINAPI startThread(LPVOID p) {
+        StartArg* a = (StartArg*)p;
+        typedef HRESULT (WINAPI* PRoInit)(int);
+        if (auto ri = (PRoInit)(void*)GetProcAddress(GetModuleHandleW(L"combase.dll"), "RoInitialize")) ri(1);
+        bool ok = a->self->startCapture(a->job->h, a->job->cap, &a->job->step);
+        if (!ok) { a->job->cap.session.reset(); a->job->cap.pool.reset(); a->job->cap.item.reset(); }
+        a->job->step.store("done");
+        a->job->state.store(ok ? 1 : 2);
+        delete a;   // if the job was given up on, this also frees the capture on this thread
+        return 0;
+    }
+    void startAsync(HWND h) {
+        auto job = std::make_shared<StartJob>();
+        job->h = h; job->t0 = GetTickCount();
+        starting[h] = job;
+        HANDLE t = CreateThread(nullptr, 0, startThread, new StartArg{this, job}, 0, nullptr);
+        if (t) CloseHandle(t);
+        else { job->state.store(2); }
+    }
+    // closing a capture talks to the other side as well: let a worker thread do it
+    static DWORD WINAPI disposeThread(LPVOID p) { delete (Cap*)p; return 0; }
+    static void dispose(Cap& c) {
+        if (!c.session && !c.pool && !c.item) return;
+        Cap* mv = new Cap(std::move(c));
+        HANDLE t = CreateThread(nullptr, 0, disposeThread, mv, 0, nullptr);
+        if (t) CloseHandle(t); else delete mv;
+    }
+    // move finished starts into `caps`; give up on the ones that take too long
+    void reapStarts() {
+        if (starting.empty()) return;
+        const DWORD now = GetTickCount();
+        for (auto it = starting.begin(); it != starting.end();) {
+            StartJob& j = *it->second;
+            int st = j.state.load();
+            if (st != 0) {
+                Cap& c = caps[it->first];
+                c = std::move(j.cap);
+                c.seen = true;
+                if (st == 2) { c.failed = true; c.failTick = now; c.retryMs = 2000; }
+                it = starting.erase(it);
+            } else if (now - j.t0 > 5000) {
+                char b[300];
+                snprintf(b, sizeof b, "starting a capture of this window has taken over 5 s and was given up on; it is stuck in: %s", j.step.load());
+                fxwatch::note(it->first, b);
+                Cap& c = caps[it->first];
+                c.failed = true; c.failTick = now; c.retryMs = 60000; c.seen = true;   // try again in a minute
+                it = starting.erase(it);
+            } else ++it;
+        }
+    }
+
     // Start capturing the windows we are asked to paint, stop capturing the ones that went away.
     void syncCaptures(const std::vector<HWND>& wanted) {
+        reapStarts();
         for (auto& kv : caps) kv.second.seen = false;
         for (auto& kv : decors) kv.second.seen = false;
         for (HWND h : wanted) {
             auto it = caps.find(h);
             if (it == caps.end()) {
-                Cap& c = caps[h];
-                if (!startCapture(h, c)) { c.failed = true; c.failTick = GetTickCount(); c.session.reset(); c.pool.reset(); c.item.reset(); }
-                c.seen = true;
+                if (!starting.count(h)) startAsync(h);
             } else {
                 it->second.seen = true;
-                if (it->second.failed && GetTickCount() - it->second.failTick > 2000) { caps.erase(it); Cap& c = caps[h]; if (!startCapture(h, c)) { c.failed = true; c.failTick = GetTickCount(); } c.seen = true; }
+                if (it->second.failed && GetTickCount() - it->second.failTick > it->second.retryMs && !starting.count(h)) {
+                    dispose(it->second); caps.erase(it); startAsync(h);
+                }
             }
             auto d = decors.find(h);
             if (d != decors.end()) d->second.seen = true;
         }
-        for (auto it = caps.begin(); it != caps.end();) it = it->second.seen ? std::next(it) : caps.erase(it);
+        for (auto it = starting.begin(); it != starting.end();) {   // windows that went away while their capture was starting
+            if (std::find(wanted.begin(), wanted.end(), it->first) == wanted.end()) {
+                if (it->second->state.load() == 0) it->second->abandoned = true;
+                it = starting.erase(it);   // the worker owns the job now and frees it when it finishes
+            } else ++it;
+        }
+        for (auto it = caps.begin(); it != caps.end();) {
+            if (it->second.seen) ++it; else { dispose(it->second); it = caps.erase(it); }
+        }
         for (auto it = decors.begin(); it != decors.end();) it = it->second.seen ? std::next(it) : decors.erase(it);
     }
 
     // Take the newest frame of every capture. Returns true when anything changed.
     bool poll() {
-        bool changed = false;
+        fxprof::Scope sp(fxprof::CpuPoll);
+        reapStarts();
+        bool changed = false, timing = false;
         for (auto& kv : caps) {
             Cap& c = kv.second;
             if (c.failed || !c.pool) continue;
@@ -690,13 +832,17 @@ struct Compositor {
                 c.tw = cw; c.th = ch;
             }
             D3D11_BOX box{0, 0, 0, (UINT)cw, (UINT)ch, 1};
+            if (fxprof::on && !timing) timing = gtPoll.begin();
             ctx->CopySubresourceRegion(c.tex.get(), 0, 0, 0, 0, src.get(), 0, &box);
+            fxprof::count(fxprof::CCapFrames); fxprof::count(fxprof::CCopyMPix, (double)cw * ch / 1e6);
             if (cs.Width != c.poolSize.Width || cs.Height != c.poolSize.Height) { // the window was resized: new buffers of the new size
                 if (SUCCEEDED(c.pool->Recreate(rtDev.get(), ABI::Windows::Graphics::DirectX::DirectXPixelFormat_B8G8R8A8UIntNormalized, 3, cs))) c.poolSize = cs;
             }
             c.frames++;
             changed = true;
         }
+        if (timing) { gtPoll.mark(0); gtPoll.end(); }
+        gtPoll.collect(fxprof::GpuCapture, 1);
         return changed;
     }
 
@@ -833,7 +979,10 @@ struct Compositor {
     // Paint the scene back to front and present it. `items` is bottom to top.
     bool render(const std::vector<GpuItem>& items) {
         if (!ok) return false;
+        fxprof::Scope spRender(fxprof::CpuComp);
         drawCalls = blurPasses = 0;
+        const bool timing = gtRender.begin();
+        fxwatch::at("compositor: building the frame");
         for (const GpuItem& it : items) if (it.themed && it.decor) uploadDecor(it.h, it.decor, it.decorKey);
 
         const float zero[4] = {0, 0, 0, 0};
@@ -859,6 +1008,7 @@ struct Compositor {
             cb.misc[2] = 1.0f; // opaque
             drawQuad(cb, wallSrv.get(), nullptr, nullptr);
         }
+        if (timing) gtRender.mark(0);
 
         for (const GpuItem& it : items) {
             if (it.skip) continue;
@@ -881,6 +1031,7 @@ struct Compositor {
             if (glass) {
                 br = blurRegion(it.frame.outer, it.frame.scale);
                 if (br.empty()) glass = false;
+                if (timing) gtRender.mark(1);
             }
             ctx->OMSetRenderTargets(2, rt2, nullptr);
             setViewport(W, H);
@@ -899,6 +1050,7 @@ struct Compositor {
             // the one draw call of this window: its frame and its contents together
             drawQuad(cb, cap.srv.get(), d != decors.end() ? d->second.srv.get() : nullptr, glass ? up[1].srv.get() : nullptr);
             unbindSrvs();
+            if (timing) gtRender.mark(2);
         }
 
         // present: colour times coverage, into the swap chain
@@ -918,7 +1070,18 @@ struct Compositor {
         ctx->Draw(3, 0);
         unbindSrvs();
         ctx->OMSetRenderTargets(0, nullptr, nullptr);
+        if (timing) { gtRender.mark(3); gtRender.end(); }
+        double tp0 = fxprof::on ? fxprof::nowMs() : 0;
+        fxwatch::at("compositor: Present");
         HRESULT hr = sc->Present(0, 0);
+        if (fxprof::on) {
+            double tp1 = fxprof::nowMs();
+            fxprof::add(fxprof::CpuPresent, tp1 - tp0);
+            if (lastPresentMs) fxprof::add(fxprof::FrameGap, tp1 - lastPresentMs);
+            lastPresentMs = tp1;
+            fxprof::count(fxprof::CFrames); fxprof::count(fxprof::CBlurPasses, blurPasses); fxprof::count(fxprof::CDrawCalls, drawCalls);
+            gtRender.collect(fxprof::GpuClearWall, 4);
+        }
         if (FAILED(hr)) { err = "Present failed: " + hrs(hr); if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) ok = false; return false; }
         return true;
     }

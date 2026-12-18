@@ -1,0 +1,26 @@
+#!/bin/sh
+# fauxwm-wayland [fauxwm options] [THEME] [-- weston options]
+# Starts Weston with the fauxwm shell plugin. Options before "--" go to fauxwm, the rest to Weston.
+# Run it from a text console (it opens its own display) or inside another Wayland/X11 session (it opens a window).
+here=$(cd "$(dirname "$0")" && pwd)
+plugin=${FAUXWM_SHELL:-}
+for d in "$here" "$here/../lib/fauxwm" "$here/../lib64/fauxwm" /usr/local/lib/fauxwm /usr/lib/fauxwm /usr/lib64/fauxwm /usr/lib/x86_64-linux-gnu/fauxwm; do
+    [ -n "$plugin" ] && break
+    [ -f "$d/fauxwm-shell.so" ] && plugin="$d/fauxwm-shell.so"
+done
+if [ -z "$plugin" ]; then echo "fauxwm-wayland: fauxwm-shell.so not found (build it with wayland/build.sh, or set FAUXWM_SHELL)" >&2; exit 1; fi
+args=""; xw=""
+nl='
+'
+while [ $# -gt 0 ]; do
+    [ "$1" = "--" ] && { shift; break; }
+    case "$1" in
+        --xwayland) xw="--xwayland" ;;
+        -h|--help) FAUXWM_ARGS="--help" exec weston --shell="$plugin" --no-config 2>&1 | sed -n '1,/^$/!p'; exit 0 ;;
+        *) args="$args$1$nl" ;;
+    esac
+    shift
+done
+FAUXWM_ARGS=${args%"$nl"}
+export FAUXWM_ARGS
+exec weston --shell="$plugin" $xw "$@"

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=FauxWM (Wayland)
+Comment=Weston-based Wayland session that wears Windows, xfwm4, Metacity and Openbox themes
+Exec=fauxwm-wayland --xwayland
+TryExec=fauxwm-wayland
+Type=Application
+DesktopNames=FauxWM

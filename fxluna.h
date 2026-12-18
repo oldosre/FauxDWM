@@ -149,7 +149,7 @@ struct LunaEngine : Engine {
         std::string file = get(sect, fileKey);
         if (file.empty()) return false;
         bool tr = forceTransparent || lower(get(sect, "transparent")) == "true";
-        int64_t key = -1;
+        int64_t key = 0xff00ff; // Windows keys out pure magenta in bitmaps without an alpha channel even when the style forgot to say so
         if (tr) {
             std::vector<int> c = ints(get(sect, "transparentcolor"));
             key = c.size() >= 3 ? ((int64_t)c[0] << 16) | (c[1] << 8) | c[2] : (int64_t)0xff00ff;

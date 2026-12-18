@@ -1,3 +1,57 @@
+# Linux (X11): glass is much cheaper, and there is a profiler
+
+Measured on a 4K test display with three glass windows: a repaint took about 94 ms, almost all of it the X server blurring
+the whole of every glass window. Now:
+
+- The blur is made only for the glass itself (the frame ring around the client area), not the whole window.
+- It is kept between repaints and made again only when something *below* the window changed or the window moved. A
+  terminal scrolling inside a glass window no longer re-blurs it (blur cost on that case: 32 ms -> 0.07 ms per repaint).
+- On high-dpi screens the blur is computed at 1/8 scale instead of 1/4 (same softness, a quarter of the pixels).
+- A frame redraw that changes neither size nor hole sends only the ring around the hole to the X server, and an unchanged
+  glass mask is not rebuilt (dragging a glass window: 8 ms -> 1.3 ms of drawing per move).
+- Measured result, same test: repaint 94 -> 17 ms with all three windows glass and being dragged.
+
+`fauxwm --profile` writes `/tmp/fauxwm-profile.txt` every 2 s (per-step timings that include the X server's time, event and
+damage counts, bytes uploaded). `--force-glass` is a developer switch that makes any theme's frames translucent glass so the
+blur path can be tested without an Aero style.
+
+# Capture start-up can no longer freeze fauxdwm
+
+Two freeze reports showed the window thread stuck inside GraphicsCapture.dll, in a COM call to another process that has no
+timeout. Starting a capture now runs on a short-lived worker thread; if it has not finished after 5 s it is given up on (and
+that window is retried a minute later), and a note naming the window and the exact step it is stuck in goes to
+`%TEMP%\\fauxdwm-freeze.txt`. Stopping a capture also happens on a worker thread.
+
+# Freeze watchdog
+
+New `fxwatch.h`: a heartbeat from the message loop, breadcrumbs for what the window thread is doing (scan, which window it is
+probing, compositor build / Present), and a watchdog thread that writes `%TEMP%\\fauxdwm-freeze.txt` with a stack trace and restarts
+fauxdwm after a stall (`--watchdog SECONDS`, `--watchdog-action restart|exit|none`).
+
+# Performance round 1 (from the --profile reports)
+
+- **Frame pacing:** the GPU path is now driven by a high-resolution waitable timer in the message loop (5 ms) instead of a 16 ms
+  WM_TIMER, which fired about every 31 ms and only when the queue was empty (measured: 23-35 fps, gaps up to 214 ms).
+- **Input layer:** rebuilt only when frames or holes move (not on hover, press, title or focus changes), and painted as the
+  rings around the holes instead of whole windows (measured: 46 ms to build + 10 ms to upload at 4K).
+- No `DwmFlush()` after a scan in GPU mode (it blocked the message loop for up to a frame).
+- The profile now splits `scan()` into EnumWindows / probing windows / theme layout, and lists the windows that produce the most
+  captured frames per second.
+
+# Profiler (`--profile`)
+
+New `fxprof.h`: timers on the CPU side and GPU timestamp queries around capture copies, clear + wallpaper, blur, window
+draw and the present pass; per-second counters; a report in `%TEMP%\fauxdwm-profile.txt`. See the README.
+
+# fauxwm for Wayland (Weston 13)
+
+New `wayland/` directory: `fauxwm-shell.so`, a Weston shell plugin that frames windows with every theme the X11 and
+Windows editions read (xfwm4, Metacity, Openbox, GTK, XP/Vista/7/8/10/11 `.msstyles`). It uses libweston-desktop and
+xdg-decoration, draws frames and shadows through an in-process helper client, and handles move/resize/maximize/
+fullscreen/minimize, Alt+Tab and the usual hotkeys, themed cursors, wallpaper and HiDPI. X11 programs under `--xwayland` are themed too: a small xcb helper switches off Weston's own X frame. Glass is drawn over a
+blurred wallpaper because Weston cannot blur what is behind a window. Launch with `fauxwm-wayland`.
+Not yet: a panel/taskbar (needs layer-shell or a custom protocol), other Weston versions.
+
 
 ## Aero: blur confined to each frame
 
@@ -63,3 +117,17 @@ frames in software or mirrors windows with DWM thumbnails. fxd3d.h does it all o
 - New `platWinBuild()` hook. The 1px outline is a new shader feature.
 - Untested on Windows; the Win10/11 part numbering was worked out from the art shapes.
 - **Vista/7 corners**: the rounded outline is now read from the strongest-alpha ridge of the frame art rather than its faint outer glow, so the corners are properly masked.
+
+## Linux (X11) edition: fauxwm
+- New `linux/` folder: `fauxwm`, a reparenting X11 window manager built on the same theme engines
+  (xfwm4, Metacity, Openbox, GTK colours, `.msstyles` XP to 11). Text and images go through cairo.
+- EWMH/ICCCM: window types, states (maximised, fullscreen, hidden, above/below), struts, `_NET_WM_MOVERESIZE`,
+  frame extents, client lists, WM_DELETE_WINDOW/WM_TAKE_FOCUS, client-side-decorated windows are left alone.
+- Compositing (when the server has Composite/Render/Damage/Fixes): ARGB frames, damage-driven repainting,
+  soft nine-piece shadows, and glass blur behind Aero frames (downscale, separable gaussian, upscale, masked to the
+  frame's rounded outline). Without it, rounded corners use the Shape extension.
+- `--replace`, `--run`, `--dpi`, `--wallpaper`, config file `~/.config/fauxwm/config`, session file `linux/fauxwm.desktop`.
+- Luna/Homestead bitmaps now key out pure magenta even when the style does not say so (this also fixes stray
+  pink corner dots on Homestead buttons in the Windows build).
+- CMake: on Linux it builds `fauxwm`; on Windows `fauxdwm` as before.
+- Linux: the Aero glass reflection is pinned to the screen (frames are drawn with real screen coordinates and redrawn while moving), as on Windows.

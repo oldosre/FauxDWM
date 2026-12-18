@@ -72,6 +72,9 @@ void platDrawText(Surface& s, const std::wstring& text, const FontSpec& f, int d
 void platDrawIcon(Surface& s, void* icon, IRect box, int alpha);
 bool platDecodeImage(const void* data, size_t size, Image& out); // PNG held in memory
 bool platAccentColor(RGBA& out);
+// The desktop rectangle in the coordinates frames are drawn in. Unset (empty): the drawing surface is the desktop (Windows).
+// The X11 window manager draws each frame into its own small surface and sets this so the glass reflection stays pinned to the screen.
+inline IRect g_screenRect{0, 0, 0, 0};
 bool platAppsLight(); // the user's "app mode": true = light
 int platWinBuild();   // Windows build number (22000 and up = Windows 11) // the desktop's accent / colorization colour, if there is one
 

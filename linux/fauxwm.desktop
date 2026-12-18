@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=FauxWM
+Comment=Window manager that wears Windows, xfwm4, Metacity and Openbox themes
+Exec=fauxwm
+TryExec=fauxwm
+Type=Application
+DesktopNames=FauxWM

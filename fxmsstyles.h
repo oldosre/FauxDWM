@@ -607,7 +607,7 @@ struct MsStylesEngine : Engine {
         const double s = in.dpi / 96.0;
         const IRect ou = o.outer, inn = in.inner;
         const Surface cv = s0.clipped(ou);
-        const IRect screen = s0.clip; // the stripes are anchored to the desktop, as on Vista
+        const IRect screen = g_screenRect.empty() ? s0.clip : g_screenRect; // the stripes are anchored to the desktop, as on Vista
         const int cw = px(CORNER_W, s), ch = px(CORNER_H, s);
         const bool rounded = !in.maximized;
 

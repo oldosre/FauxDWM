@@ -49,6 +49,8 @@ namespace Gdiplus { using std::min; using std::max; }
 #include <gdiplus.h>
 #include <unordered_map>
 #include "fxd3d.h"
+#include "fxprof.h"
+#include "fxwatch.h"
 
 #ifdef _MSC_VER
 #pragma comment(lib, "user32.lib")
@@ -746,6 +748,21 @@ static void paintBackdrop() {
 // Everything the drawing depends on, folded into one number. Scans run four times a second and on
 // every window event; without this, the same frame is redrawn and pushed to the screen dozens of
 // times a second over a live mirror, which is half of what made switching windows look unsteady.
+// What the invisible input layer depends on: where the frames and holes are, not how they look.
+static uint64_t sigInputLayer() {
+    uint64_t s = 1469598103934665603ull;
+    auto mixv = [&](uint64_t v) { s = (s ^ v) * 1099511628211ull; };
+    auto mixr = [&](const IRect& r) { mixv((uint32_t)r.l); mixv((uint32_t)r.t); mixv((uint32_t)r.r); mixv((uint32_t)r.b); };
+    mixv(g_wins.size()); mixv((uint64_t)(uintptr_t)g_bits); mixv((uint32_t)g_cw); mixv((uint32_t)g_ch);
+    for (const WinInfo& w : g_wins) {
+        mixv((uint64_t)(uintptr_t)w.h);
+        mixv((uint32_t)w.decorated | ((uint32_t)w.occluder << 1) | ((uint32_t)w.in.maximized << 3));
+        mixr(w.fr); mixr(w.in.inner); mixr(w.out.outer);
+    }
+    return s;
+}
+static uint64_t g_inputSig; static bool g_inputValid;
+
 static uint64_t sigInputs() {
     uint64_t s = 1469598103934665603ull;
     auto mixv = [&](uint64_t v) { s = (s ^ v) * 1099511628211ull; };
@@ -878,7 +895,7 @@ static void updateGpuMode() {
         stopGpu();
         if (g_host) ShowWindow(g_host, SW_SHOWNOACTIVATE);
         if (g_backdrop) ShowWindow(g_backdrop, SW_SHOWNOACTIVATE);
-        g_renderValid = false;
+        g_renderValid = g_inputValid = false;
         return;
     }
     if (!want || g_gpu) return;
@@ -906,8 +923,10 @@ static void updateGpuMode() {
         static bool told;
         if (!told) {
             told = true;
+            fxwatch::modal++;
             MessageBoxW(nullptr, (L"The Direct3D 11 compositor could not start:\n\n" + widen(g_gpuErr) + L"\n\nUsing the software renderer instead.").c_str(),
                         L"fauxdwm", MB_ICONWARNING | MB_TOPMOST);
+            fxwatch::modal--;
         }
         return;
     }
@@ -919,12 +938,15 @@ static void updateGpuMode() {
     if (g_host) ShowWindow(g_host, SW_HIDE);
     if (g_backdrop) ShowWindow(g_backdrop, SW_HIDE);
     destroyGlass();
-    g_renderValid = false;
+    g_renderValid = g_inputValid = false;
 }
 
 // Build the scene for the compositor and draw it.
 static void renderGpu() {
     if (!g_gpu) return;
+    fxwatch::at("renderGpu");
+    fxprof::Scope spRG(fxprof::CpuRenderGpu);
+    fxprof::count(fxprof::CRenderGpu);
     if (!g_comp.ok) { g_gpuErr = g_comp.err; stopGpu(); updateGpuMode(); return; }
     g_comp.setAtlas(g_engine->gpuAtlas(), (const void*)(uintptr_t)g_engineGen);
     std::vector<GpuItem> items;
@@ -941,7 +963,7 @@ static void renderGpu() {
                 if (gi.frame.hasDecor) {
                     Image& di = g_decorImgs[w.h];
                     Image fresh; uint64_t key = 0;
-                    renderDecor(w, gi.frame, fresh, key);
+                    { fxprof::Scope spD(fxprof::CpuDecor); renderDecor(w, gi.frame, fresh, key); }
                     di = std::move(fresh);
                     gi.decor = &di; gi.decorKey = key;
                 }
@@ -951,46 +973,98 @@ static void renderGpu() {
         items.push_back(std::move(gi));
     }
     g_comp.syncCaptures(hs);
+    if (fxprof::on) {
+        fxprof::nWindows = 0; fxprof::nGlass = 0;
+        for (const GpuItem& i : items) if (i.themed) { fxprof::nWindows++; if (i.frame.glass) fxprof::nGlass++; }
+        fxprof::nCaptures = (int)g_comp.caps.size(); fxprof::canvasW = g_cw; fxprof::canvasH = g_ch;
+    }
     g_items = std::move(items);
     g_itemWnds = std::move(hs);
     g_comp.render(g_items);
     g_gpuDirty = false;
 }
 
-// Called every ~16 ms: pick up new captured frames, redraw when something changed.
+// Which windows keep producing frames: every captured frame costs a full redraw, so an animating window is expensive.
+static std::string captureRates() {
+    static std::unordered_map<HWND, unsigned> prev; static double prevT = 0;
+    double t = fxprof::nowMs(), secs = prevT ? (t - prevT) / 1000.0 : 1.0;
+    prevT = t;
+    std::vector<std::pair<double, HWND>> v;
+    for (auto& kv : g_comp.caps) { unsigned before = prev.count(kv.first) ? prev[kv.first] : 0; v.push_back({(kv.second.frames - before) / secs, kv.first}); }
+    prev.clear();
+    for (auto& kv : g_comp.caps) prev[kv.first] = kv.second.frames;
+    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::string s = "\r\ncaptured frames per second, by window\r\n";
+    for (size_t i = 0; i < v.size() && i < 10; i++) {
+        wchar_t cls[80] = L"", ttl[80] = L"";
+        GetClassNameW(v[i].second, cls, 80); InternalGetWindowText(v[i].second, ttl, 80);
+        char b[400];
+        snprintf(b, sizeof b, "  %6.1f  %p  %s  \"%s\"\r\n", v[i].first, (void*)v[i].second, narrow(cls).c_str(), narrow(ttl).c_str());
+        s += b;
+    }
+    return s;
+}
+
+// Called every few ms: pick up new captured frames, redraw when something changed.
 static void gpuTick() {
+    fxprof::tick([]() { return g_gpu ? g_comp.describe() + captureRates() : std::string("software renderer: no GPU numbers\r\n"); });
     if (!g_gpu) return;
+    if (fxprof::on) { g_comp.gtRender.collect(fxprof::GpuClearWall, 4); g_comp.gtPoll.collect(fxprof::GpuCapture, 1); }
+    double t0 = fxprof::on ? fxprof::nowMs() : 0;
+    fxwatch::at("gpuTick: poll captures");
     bool ch = g_comp.poll();
     DWORD now = GetTickCount();
     if (now - g_lastSync > 1000) { g_lastSync = now; g_comp.syncCaptures(g_itemWnds); }
-    if (!ch && !g_gpuDirty) return;
-    if (!g_comp.ok) return;
-    g_comp.render(g_items);
-    g_gpuDirty = false;
+    if (ch || g_gpuDirty) {
+        if (!fxwatch::wantedSince.load()) fxwatch::wantedSince.store(GetTickCount64());
+        if (g_comp.ok) {
+            fxwatch::at("gpuTick: compositor render");
+            g_comp.render(g_items); g_gpuDirty = false;
+            fxwatch::wantedSince.store(0);
+        }
+    }
+    fxwatch::at("message loop");
+    if (fxprof::on && (ch || g_gpuDirty)) fxprof::add(fxprof::CpuTick, fxprof::nowMs() - t0);
 }
 
 static void render() {
     if (!g_bits) return;
+    fxprof::count(fxprof::CRender);
     uint64_t sig = sigInputs();
-    if (g_renderValid && sig == g_renderSig) return;
+    if (g_renderValid && sig == g_renderSig) { fxprof::count(fxprof::CRenderSkipped); return; }
     g_renderSig = sig; g_renderValid = true;
+    if (g_gpu) { // the input layer changes only when frames or holes move: a hover or a title change just redraws the picture
+        uint64_t si = sigInputLayer();
+        if (g_inputValid && si == g_inputSig) { renderGpu(); return; }
+        g_inputSig = si; g_inputValid = true;
+    }
     GdiFlush();
+    double tIn0 = fxprof::on ? fxprof::nowMs() : 0;
     memset(g_bits, 0, (size_t)g_cw * g_ch * 4);
     Surface cs = canvasSurface();
     if (g_gpu) {
         // The picture is the compositor's. This layer only has to catch the mouse on the frames: alpha 1
         // (invisible) there, 0 everywhere else.
+        // Only the frames matter (the layer starts out all zero), so paint just the ring around each hole, and clear a
+        // window's area only where an earlier window's ring lies under it. Filling whole windows cost tens of ms at 4K.
+        std::vector<IRect> rings;
         for (auto it = g_wins.rbegin(); it != g_wins.rend(); ++it) {
             WinInfo& w = *it;
-            if (w.occluder) fill(cs, w.decorated && w.in.maximized ? IRect{w.out.outer.l, w.out.outer.t, w.out.outer.r, w.in.inner.b} : w.fr, 0, true);
+            if (w.occluder) {
+                IRect a = w.decorated && w.in.maximized ? IRect{w.out.outer.l, w.out.outer.t, w.out.outer.r, w.in.inner.b} : w.fr;
+                for (const IRect& rg : rings) { IRect x = isect(rg, a); if (!x.empty()) fill(cs, x, 0, true); }
+            }
             if (!w.decorated) continue;
-            fill(cs, w.out.outer, 0x01000000u, true);
-            fill(cs, w.in.inner, 0, true);
+            const IRect o = w.out.outer, n = w.in.inner;
+            const IRect strips[4] = { IRect{o.l, o.t, o.r, n.t}, IRect{o.l, n.t, n.l, n.b}, IRect{n.r, n.t, o.r, n.b}, IRect{o.l, n.b, o.r, o.b} };
+            for (const IRect& st : strips) if (!st.empty()) { fill(cs, st, 0x01000000u, true); rings.push_back(st); }
         }
         POINT dst{g_ox, g_oy}, src{0, 0};
         SIZE sz{g_cw, g_ch};
         BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        double tIn1 = fxprof::on ? fxprof::nowMs() : 0;
         UpdateLayeredWindow(g_overlay, nullptr, &dst, &sz, g_memDC, &src, 0, &bf, ULW_ALPHA);
+        if (fxprof::on) { fxprof::add(fxprof::CpuInputBuild, tIn1 - tIn0); fxprof::add(fxprof::CpuInputUpload, fxprof::nowMs() - tIn1); }
         renderGpu();
         return;
     }
@@ -1139,9 +1213,12 @@ static void reapThumbs() {
 }
 
 static void scan() {
+    fxprof::Scope spScan(fxprof::CpuScan);
+    fxwatch::at("scan: enumerating windows");
     std::vector<HWND> all;
-    EnumWindows(enumProc, (LPARAM)&all);
+    { fxprof::Scope spE(fxprof::ScanEnum); EnumWindows(enumProc, (LPARAM)&all); }
     HWND fg = GetForegroundWindow();
+    fxwatch::at("scan: examining windows");
     std::vector<WinInfo> wins;
     bool seenOurs = false, aboveUs = false;
     for (HWND h : all) {
@@ -1153,6 +1230,7 @@ static void scan() {
         if (!IsWindowVisible(h) || IsIconic(h)) continue;
         DWORD cloaked = 0;
         if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof cloaked)) && cloaked) continue;
+        fxwatch::probe.store(h);
         WinInfo w; w.h = h;
         RECT wr, fr, inner{};
         if (!GetWindowRect(h, &wr) || IsRectEmpty(&wr)) continue;
@@ -1174,7 +1252,9 @@ static void scan() {
             TITLEBARINFO tbi{}; tbi.cbSize = sizeof tbi;
             WINDOWINFO wi{}; wi.cbSize = sizeof wi;
             RECT cr{};
-            if (GetTitleBarInfo(h, &tbi) && !(tbi.rgstate[0] & STATE_SYSTEM_INVISIBLE) && GetWindowInfo(h, &wi) && GetClientRect(h, &cr)) {
+            bool probed;
+            { fxprof::Scope spP(fxprof::ScanProbe); probed = GetTitleBarInfo(h, &tbi) && !(tbi.rgstate[0] & STATE_SYSTEM_INVISIBLE) && GetWindowInfo(h, &wi) && GetClientRect(h, &cr); }
+            if (probed) {
                 // Where the content really is: ask for the client rectangle in screen coordinates rather
                 // than deriving it from border metrics. Fixed-size (thin-border) and DPI-scaled windows
                 // do not sit inside their window rectangle the way the metrics suggest.
@@ -1218,11 +1298,13 @@ static void scan() {
             wchar_t buf[512];
             int n = InternalGetWindowText(h, buf, 512);
             w.in.title.assign(buf, n > 0 ? n : 0);
-            computeLayout(w, top - g_oy);
+            { fxprof::Scope spL(fxprof::ScanLayout); computeLayout(w, top - g_oy); }
         }
         wins.push_back(std::move(w));
     }
+    fxwatch::probe.store(nullptr);
     g_wins.swap(wins);
+    fxwatch::at("scan: render");
     if (!g_gpu) syncThumbs();
     render();
     if (g_glassMode == 1) { // follow the colour of whichever frame is active
@@ -1442,7 +1524,7 @@ static void createCanvas() {
     }
     destroyGlass(); // the panes follow the frames' new positions; updateGlass rebuilds them on the next scan
     g_glassFailed = false;
-    g_renderValid = false;
+    g_renderValid = g_inputValid = false;
     for (auto& t : g_thumbs) t.dst = IRect{};
 }
 
@@ -1450,14 +1532,16 @@ static void reloadTheme() {
     std::string err;
     std::unique_ptr<Engine> e = loadThemeEngine(g_themeDir, g_prefer, err);
     if (!e) {
+        fxwatch::modal++;
         MessageBoxW(nullptr, (widen(err) + L"\n\nUsing the built-in theme instead.").c_str(), L"fauxdwm", MB_ICONWARNING | MB_TOPMOST);
+        fxwatch::modal--;
         e.reset(new FlatEngine());
     }
     g_wins.clear(); // layouts point into the old engine
     g_engine = std::move(e);
     g_engineGen++;
     g_engine->setBlurBacked(g_glassMode != 0);
-    g_renderValid = false;
+    g_renderValid = g_inputValid = false;
     paintBackdrop();
     updateGpuMode();
 }
@@ -1478,6 +1562,7 @@ static void dumpDebug() {
     if (!g_gpuErr.empty()) fprintf(f, "gpu error: %s\r\n", g_gpuErr.c_str());
     if (g_gpu) fputs(g_comp.describe().c_str(), f);
     fprintf(f, "\r\n");
+    if (fxprof::on && !fxprof::lastReport.empty()) fprintf(f, "%s\r\n", fxprof::lastReport.c_str());
     auto R = [&](const char* n, const IRect& r) { fprintf(f, "  %-10s %6d %6d %6d %6d  (%d x %d)\r\n", n, r.l, r.t, r.r, r.b, r.w(), r.h()); };
     for (const WinInfo& w : g_wins) {
         wchar_t cls[128] = L"", ttl[128] = L"";
@@ -1518,6 +1603,7 @@ static void CALLBACK winEvent(HWINEVENTHOOK, DWORD, HWND hwnd, LONG idObject, LO
 }
 
 static LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
+    fxwatch::pulse(); fxwatch::lastMsg.store(m); fxwatch::at("handling a window message");
     switch (m) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_APP_SCAN: {
@@ -1527,7 +1613,7 @@ static LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM wp, LPARAM lp) {
         while (PeekMessageW(&m2, h, WM_APP_SCAN, WM_APP_SCAN, PM_REMOVE)) {}
         g_scanPending = false;
         scan();
-        DwmFlush(); // pace ourselves to the real compositor
+        if (!g_gpu) DwmFlush(); // pace ourselves to the real compositor (the GPU path has its own loop)
         return 0;
     }
     case WM_TIMER:
@@ -1611,6 +1697,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     if (HMODULE sh = LoadLibraryW(L"shcore.dll"))
         pGetDpiForMonitor = (HRESULT (WINAPI*)(HMONITOR, int, UINT*, UINT*))(void*)GetProcAddress(sh, "GetDpiForMonitor");
 
+    { // started by the watchdog: wait for the frozen copy to be gone so the single-instance check passes
+        int ac = 0; LPWSTR* av = CommandLineToArgvW(GetCommandLineW(), &ac);
+        for (int i = 1; av && i + 1 < ac; i++) if (!lstrcmpiW(av[i], L"--after-pid")) {
+            if (HANDLE ph = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)_wtoi(av[i + 1]))) { WaitForSingleObject(ph, 15000); CloseHandle(ph); }
+        }
+    }
     HANDLE mtx = CreateMutexW(nullptr, TRUE, L"fauxdwm-single-instance");
     if (mtx && GetLastError() == ERROR_ALREADY_EXISTS) return 0;
 
@@ -1619,11 +1711,17 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    int wdSeconds = 10, wdAction = 1, wdRestarts = 0;
     for (int i = 1; argv && i < argc; i++) {
         if (!lstrcmpiW(argv[i], L"--no-mirror")) g_mirror = false;
         else if (!lstrcmpiW(argv[i], L"--no-crop")) g_crop = false;
         else if (!lstrcmpiW(argv[i], L"--no-blur")) g_blur = false;
         else if (!lstrcmpiW(argv[i], L"--no-gpu")) g_gpuWanted = false;
+        else if (!lstrcmpiW(argv[i], L"--profile")) fxprof::on = true;
+        else if (!lstrcmpiW(argv[i], L"--watchdog") && i + 1 < argc) wdSeconds = _wtoi(argv[++i]);
+        else if (!lstrcmpiW(argv[i], L"--watchdog-action") && i + 1 < argc) { ++i; wdAction = !lstrcmpiW(argv[i], L"none") ? 0 : !lstrcmpiW(argv[i], L"exit") ? 2 : 1; }
+        else if (!lstrcmpiW(argv[i], L"--restarts") && i + 1 < argc) wdRestarts = _wtoi(argv[++i]);
+        else if (!lstrcmpiW(argv[i], L"--after-pid") && i + 1 < argc) ++i;
         else if (!lstrcmpiW(argv[i], L"--variant") && i + 1 < argc) g_styleVariant = narrow(argv[++i]);
         else if (!lstrcmpiW(argv[i], L"--content-opaque")) g_contentOpaque = true;
         else if (!lstrcmpiW(argv[i], L"--engine") && i + 1 < argc) g_prefer = lower(narrow(argv[++i]));
@@ -1677,14 +1775,37 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
     RegisterHotKey(g_overlay, 3, MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT, 'D'); // same dump, in case F10 is taken
     HWINEVENTHOOK hk1 = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, nullptr, winEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     HWINEVENTHOOK hk2 = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_UNCLOAKED, nullptr, winEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-    SetTimer(g_overlay, 3, 16, nullptr); // compositor: pick up captured frames
+    // Compositor: pick up captured frames. A WM_TIMER fires at best every 15.6 ms and only when the queue is empty, which held
+    // the picture to about 30 frames a second; a high-resolution waitable timer in the message loop does not have that limit.
+    HANDLE tmr = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /*CREATE_WAITABLE_TIMER_HIGH_RESOLUTION*/, TIMER_ALL_ACCESS);
+    if (!tmr) tmr = CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    if (tmr) { LARGE_INTEGER due; due.QuadPart = -50000; SetWaitableTimer(tmr, &due, 5, nullptr, nullptr, FALSE); }
+    else SetTimer(g_overlay, 3, 16, nullptr);
     SetTimer(g_overlay, 1, 500, nullptr); // safety net: titles, icons, style changes that raise no event
     scan();
+    fxwatch::start(wdSeconds, wdAction, wdRestarts);
 
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    if (!tmr) {
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    } else {
+        DWORD lastTick = 0;
+        bool quit = false;
+        while (!quit) {
+            fxwatch::pulse(); fxwatch::at("message loop");
+            DWORD r = MsgWaitForMultipleObjectsEx(1, &tmr, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            fxwatch::pulse();
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                if (msg.message == WM_QUIT) { quit = true; break; }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            DWORD now = GetTickCount();
+            if (!quit && (r == WAIT_OBJECT_0 || now - lastTick >= 8)) { gpuTick(); lastTick = now; }   // also under a flood of messages
+        }
     }
     UnhookWinEvent(hk1); UnhookWinEvent(hk2);
     for (auto& t : g_thumbs) if (t.th) DwmUnregisterThumbnail(t.th);
