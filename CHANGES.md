@@ -1,3 +1,9 @@
+# Linux (X11): crash when the screen size changes
+
+fauxwm called `XRRUpdateConfiguration(NULL)` on a RandR screen-change (or root resize) event; libXrandr dereferences that
+argument, so servers that send such an event at start-up or when their window is resized (Xephyr, some nested or remote servers)
+crashed it, while servers that never send one did not. It is now given the event.
+
 # Linux (X11): glass is much cheaper, and there is a profiler
 
 Measured on a 4K test display with three glass windows: a repaint took about 94 ms, almost all of it the X server blurring

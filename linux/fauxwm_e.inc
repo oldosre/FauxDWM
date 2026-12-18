@@ -134,8 +134,8 @@ static void handlePropertyNotify(XPropertyEvent& e) {
     else if (e.atom == XA_WM_TRANSIENT_FOR) { Window t = 0; c->transientFor = XGetTransientForHint(dpy, c->win, &t) ? t : 0; }
 }
 
-static void screenChanged() {
-    XRRUpdateConfiguration(nullptr);
+static void screenChanged(XEvent* ev) {
+    XRRUpdateConfiguration(ev); // must be given the event: it updates Xlib's idea of the screen size from it
     scrW = DisplayWidth(dpy, scr); scrH = DisplayHeight(dpy, scr);
     g_screenRect = IRect{0, 0, scrW, scrH};
     updateMonitors(); updateWorkArea();
@@ -199,7 +199,7 @@ static void handleEvent(XEvent& ev) {
     case ReparentNotify: if (g_comp && ev.xreparent.event == root) { if (ev.xreparent.parent == root) cwAdd(ev.xreparent.window, g_cw.empty() ? None : g_cw.back().id); else cwRemove(ev.xreparent.window); } break;
     case ConfigureNotify: {
         XConfigureEvent& e = ev.xconfigure;
-        if (e.window == root) { if (e.width != scrW || e.height != scrH) screenChanged(); break; }
+        if (e.window == root) { if (e.width != scrW || e.height != scrH) screenChanged(&ev); break; }
         if (g_comp && e.event == root) if (CWin* w = cwFind(e.window)) {
             markDirty(cwFullRect(*w));
             if (w->w != e.width || w->h != e.height || w->bw != e.border_width) cwFreePic(*w);
@@ -255,7 +255,7 @@ static void handleEvent(XEvent& ev) {
             }
         } else if (haveShape && ev.type == evShapeBase + ShapeNotify) {
             if (g_comp) if (CWin* w = cwFind(((XShapeEvent*)&ev)->window)) { cwFreePic(*w); markDirty(cwFullRect(*w)); }
-        } else if (haveRandr && ev.type == evRandrBase + RRScreenChangeNotify) screenChanged();
+        } else if (haveRandr && ev.type == evRandrBase + RRScreenChangeNotify) screenChanged(&ev);
         break;
     }
 }
